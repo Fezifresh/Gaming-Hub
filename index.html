@@ -474,21 +474,19 @@
 
   <div id="toast" class="retro-font">AUTO-SAVE ERFOLGREICH!</div>
 
-  <script>
-    // ==========================================
-    // 1. SUPABASE INITIALISIERUNG
-    // ==========================================
+<script>
     const SUPABASE_URL = https://lvtxujytcmftpzmxvjrn.supabase.co/rest/v1/;
     const SUPABASE_ANON_KEY = eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Imx2dHh1anl0Y21mdHB6bXh2anJuIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTcyNDc5NDksImV4cCI6MjExMjgyMzk0OX0.KO4EGZEeFxrw5PsLJSwncvG0QjLH7r-iBjDZXuXI_Qg;
 
-    const supabaseClient =
-      (SUPABASE_URL.startsWith('http') && window.supabase)
-        ? window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY)
-        : null;
+    let supabaseClient = null;
+    try {
+      if (SUPABASE_URL.startsWith('http') && window.supabase) {
+        supabaseClient = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+      }
+    } catch (err) {
+      console.error('Supabase Init-Fehler:', err);
+    }
 
-    // ==========================================
-    // 2. KONFIGURATION DER LERNSPIELE
-    // ==========================================
     const SPIELE = [
       {
         id: 'deutsch',
@@ -542,60 +540,96 @@
 
     let activeGameId = null;
 
-    let userState = JSON.parse(localStorage.getItem('arcade_hub_v2')) || {
-      username: '',
-      progress: {
-        deutsch:  { saveCode: '', wert: 0 },
-        englisch: { saveCode: '', wert: 0 },
-        mathe:    { saveCode: '', wert: 0 },
-        gpg:      { saveCode: '', wert: 0 }
+    function createDefaultState() {
+      return {
+        username: '',
+        progress: {
+          deutsch:  { saveCode: '', wert: 0 },
+          englisch: { saveCode: '', wert: 0 },
+          mathe:    { saveCode: '', wert: 0 },
+          gpg:      { saveCode: '', wert: 0 }
+        }
+      };
+    }
+
+    function readLocalState() {
+      try {
+        const raw = localStorage.getItem('arcade_hub_v2');
+        if (!raw) return createDefaultState();
+        const parsed = JSON.parse(raw);
+        return {
+          username: parsed.username || '',
+          progress: { ...createDefaultState().progress, ...(parsed.progress || {}) }
+        };
+      } catch (err) {
+        return createDefaultState();
       }
-    };
+    }
+
+    let userState = readLocalState();
 
     function saveLocalCache() {
-      localStorage.setItem('arcade_hub_v2', JSON.stringify(userState));
+      try {
+        localStorage.setItem('arcade_hub_v2', JSON.stringify(userState));
+      } catch (err) {
+        // Ignorieren, falls Storage im Kontext gesperrt ist
+      }
       renderHub();
     }
 
     async function loadUserProgressFromSupabase(username) {
-      if (!supabaseClient || !username) return;
-      const { data, error } = await supabaseClient
-        .from('spieler_staende')
-        .select('spiel_id, save_code, wert')
-        .eq('username', username);
+      if (!supabaseClient || !username) return false;
+      try {
+        const { data, error } = await supabaseClient
+          .from('spieler_staende')
+          .select('spiel_id, save_code, wert')
+          .eq('username', username);
 
-      if (error || !Array.isArray(data)) return;
-
-      data.forEach((row) => {
-        if (userState.progress[row.spiel_id]) {
-          userState.progress[row.spiel_id] = {
-            saveCode: row.save_code || '',
-            wert: Number(row.wert) || 0
-          };
+        if (error) {
+          console.error('Supabase Lade-Fehler:', error);
+          showToast(`SUPABASE: ${error.message}`);
+          return false;
         }
-      });
-      saveLocalCache();
+
+        if (Array.isArray(data)) {
+          data.forEach((row) => {
+            if (userState.progress[row.spiel_id]) {
+              userState.progress[row.spiel_id] = {
+                saveCode: row.save_code || '',
+                wert: Number(row.wert) || 0
+              };
+            }
+          });
+          saveLocalCache();
+        }
+        return true;
+      } catch (err) {
+        console.error('Supabase Netzwerk-Fehler:', err);
+        return false;
+      }
     }
 
     async function upsertProgressToSupabase(spielId, saveCode, wert) {
       if (!supabaseClient || !userState.username) return;
-      await supabaseClient
-        .from('spieler_staende')
-        .upsert(
-          {
-            username: userState.username,
-            spiel_id: spielId,
-            save_code: saveCode,
-            wert: Number(wert) || 0,
-            updated_at: new Date().toISOString()
-          },
-          { onConflict: 'username,spiel_id' }
-        );
+      try {
+        const { error } = await supabaseClient
+          .from('spieler_staende')
+          .upsert(
+            {
+              username: userState.username,
+              spiel_id: spielId,
+              save_code: saveCode,
+              wert: Number(wert) || 0,
+              updated_at: new Date().toISOString()
+            },
+            { onConflict: 'username,spiel_id' }
+          );
+        if (error) console.error('Supabase Speicher-Fehler:', error);
+      } catch (err) {
+        console.error('Supabase Speicher-Fehler:', err);
+      }
     }
 
-    // ==========================================
-    // 3. POSTMESSAGE-SCHNITTSTELLE ZU DEN SPIELEN
-    // ==========================================
     window.addEventListener('message', (event) => {
       const data = event.data;
       if (!data || data.type !== 'SAVE_PROGRESS') return;
@@ -628,15 +662,18 @@
     }
 
     async function handleLogin(e) {
-      e.preventDefault();
-      const inputName = document.getElementById('login-user').value.trim().toLowerCase();
-      if (!inputName) return;
+      if (e && typeof e.preventDefault === 'function') {
+        e.preventDefault();
+      }
+      const userInput = document.getElementById('login-user');
+      const inputName = (userInput ? userInput.value : '').trim().toLowerCase() || 'spieler_1';
 
       userState.username = inputName;
       saveLocalCache();
-      await loadUserProgressFromSupabase(inputName);
       showHub();
       showToast(`WILLKOMMEN, ${inputName.toUpperCase()}!`);
+
+      await loadUserProgressFromSupabase(inputName);
     }
 
     function handleLogout() {
@@ -702,7 +739,7 @@
                 <span class="score-display">${daten.wert}${spiel.einheit}</span>
               </div>
 
-              <button class="btn-play retro-font" onclick="launchGame('${spiel.id}')">
+              <button type="button" class="btn-play retro-font" onclick="launchGame('${spiel.id}')">
                 ${hatSpielstand ? '▶ WEITERSPIELEN' : '▶ SPIEL STARTEN'}
               </button>
             </div>
@@ -755,13 +792,15 @@
 
     function showToast(msg) {
       const t = document.getElementById('toast');
+      if (!t) return;
       t.textContent = msg;
       t.classList.add('show');
       setTimeout(() => t.classList.remove('show'), 2500);
     }
 
     if (userState.username) {
-      loadUserProgressFromSupabase(userState.username).then(() => showHub());
+      showHub();
+      loadUserProgressFromSupabase(userState.username);
     }
   </script>
 </body>
